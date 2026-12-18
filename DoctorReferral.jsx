@@ -2,6 +2,13 @@ import React, { useState } from "react";
 
 const BASE_URL = "https://road-safty-hack.onrender.com"; // Member 2's confirm 
 
+const MAJOR_HOSPITALS = [
+  { id: "HOSP_TRAUMA_01", name: "District Trauma Centre (Level 1 — ICU & Neuro)" },
+  { id: "HOSP_CIVIL_02", name: "Civil Hospital Emergency Wing (24x7 Trauma)" },
+  { id: "HOSP_CITY_03", name: "City Multi-Specialty Hospital (Ortho & Surgery)" },
+  { id: "HOSP_HIGHWAY_04", name: "Highway Trauma Care Unit (Blood Bank)" },
+];
+
 export default function DoctorReferral({ crashData }) {
   const {
     crash_id,
@@ -83,17 +90,22 @@ export default function DoctorReferral({ crashData }) {
       </div>
 
       <div className="mb-4">
-        <label className="block text-sm font-semibold mb-1">
-          Referral Hospital ID (sirf refer karne par):
-        </label>
-        <input
-          type="text"
-          placeholder="e.g., HOSP_AIIMS_01"
-          value={referral_hospital_id}
-          onChange={(e) => setReferralHospitalId(e.target.value)}
-          className="w-full p-2 border rounded-lg"
-        />
-      </div>
+  <label className="block text-sm font-semibold mb-1">
+    Select Major Hospital (sirf refer karne par):
+  </label>
+  <select
+    value={referral_hospital_id}
+    onChange={(e) => setReferralHospitalId(e.target.value)}
+    className="w-full p-2.5 border rounded-lg bg-white"
+  >
+    <option value="">-- Hospital choose karein --</option>
+    {MAJOR_HOSPITALS.map((hosp) => (
+      <option key={hosp.id} value={hosp.id}>
+        {hosp.name} ({hosp.id})
+      </option>
+    ))}
+  </select>
+</div>
 
       <div className="flex gap-3">
         <button
