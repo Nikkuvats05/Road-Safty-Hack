@@ -2,6 +2,7 @@ import asyncio
 import math
 import os
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import Literal, Optional
 
 import aiosqlite
@@ -17,8 +18,9 @@ TWILIO_ACCOUNT_SID = os.getenv("TWILIO_ACCOUNT_SID", "")
 TWILIO_AUTH_TOKEN = os.getenv("TWILIO_AUTH_TOKEN", "")
 TWILIO_FROM_NUMBER = os.getenv("TWILIO_FROM_NUMBER", "")
 
-# Lock taaki 50+ simultaneous crashes par SQLite lock error na aaye
+# Concurrency guards for 50+ simultaneous crashes on free tier
 db_write_lock = asyncio.Lock()
+routing_semaphore = asyncio.Semaphore(10)
 
 AMBULANCE_STATIONS = [
     {
@@ -30,10 +32,17 @@ AMBULANCE_STATIONS = [
     },
     {
         "dispatch_station_id": "AMB_CTRL_02",
-        "name": "Highway Trauma Unit North",
+        "name": "Highway Trauma Unit North (NH-44)",
         "latitude": 28.7041,
         "longitude": 77.1025,
         "phone": "+911080000002",
+    },
+    {
+        "dispatch_station_id": "AMB_CTRL_03",
+        "name": "South NCR Trauma Unit (NH-48)",
+        "latitude": 28.5355,
+        "longitude": 77.2500,
+        "phone": "+911080000003",
     },
 ]
 
@@ -47,7 +56,7 @@ class CrashAlertPayload(BaseModel):
     crash_id: str = Field(..., examples=["CRASH_001"])
     latitude: float = Field(..., examples=[28.6304])
     longitude: float = Field(..., examples=[77.2177])
-    timestamp: str = Field(..., examples=["2026-12-18T10:30:00Z"])
+    timestamp: str = Field(..., examples=["2026-12-18T11:30:00Z"])
     victim_count: Optional[int] = Field(default=1, ge=1)
     injury_severity: Optional[InjurySeverity] = None
     vehicle_type: Optional[VehicleType] = None
@@ -92,6 +101,24 @@ async def init_db():
             )
             """
         )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS dispatches (
+                crash_id TEXT PRIMARY KEY,
+                dispatch_station_id TEXT NOT NULL,
+                station_name TEXT NOT NULL,
+                station_phone TEXT NOT NULL,
+                route_provider TEXT NOT NULL,
+                route_distance_meters REAL NOT NULL,
+                route_duration_seconds REAL NOT NULL,
+                eta_minutes REAL NOT NULL,
+                google_maps_route_url TEXT NOT NULL,
+                sms_mode TEXT NOT NULL,
+                sms_body TEXT NOT NULL,
+                dispatched_at TEXT NOT NULL
+            )
+            """
+        )
         await db.commit()
 
 
@@ -132,15 +159,17 @@ def find_nearest_station(latitude: float, longitude: float) -> dict:
     )
 
 
-async def send_ambulance_sms(station: dict, payload: CrashAlertPayload, route_info: dict):
-    eta_mins = round((route_info.get("route_duration_seconds") or 0) / 60, 1)
-    sms_body = (
-        f"EMERGENCY CRASH ALERT [{payload.crash_id}]\n"
-        f"Location: https://maps.google.com/?q={payload.latitude},{payload.longitude}\n"
-        f"Contact: {payload.contact_number} | Victims: {payload.victim_count}\n"
-        f"Severity: {payload.injury_severity or 'unknown'} | ETA: {eta_mins} min"
+def build_sms_body(payload: CrashAlertPayload, eta_mins: float, route_url: str) -> str:
+    return (
+        f"EMERGENCY CRASH ALERT [{payload.crash_id}] | "
+        f"Victims: {payload.victim_count} | "
+        f"Severity: {payload.injury_severity or 'pending_triage'} | "
+        f"Contact: {payload.contact_number} | "
+        f"ETA: {eta_mins} min | Route: {route_url}"
     )
 
+
+async def send_ambulance_sms(station: dict, sms_body: str):
     if TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN and TWILIO_FROM_NUMBER:
         url = f"https://api.twilio.com/2010-04-01/Accounts/{TWILIO_ACCOUNT_SID}/Messages.json"
         try:
@@ -165,43 +194,44 @@ async def calculate_fastest_route(
     origin_lat: float, origin_lon: float, dest_lat: float, dest_lon: float
 ) -> dict:
     try:
-        async with httpx.AsyncClient(timeout=2.5) as client:
-            if GOOGLE_MAPS_API_KEY:
-                resp = await client.get(
-                    "https://maps.googleapis.com/maps/api/directions/json",
-                    params={
-                        "origin": f"{origin_lat},{origin_lon}",
-                        "destination": f"{dest_lat},{dest_lon}",
-                        "departure_time": "now",
-                        "key": GOOGLE_MAPS_API_KEY,
-                    },
-                )
-                data = resp.json()
-                if data.get("routes"):
-                    route = data["routes"][0]
-                    leg = route["legs"][0]
-                    duration = leg.get("duration_in_traffic", leg["duration"])["value"]
-                    return {
-                        "provider": "google_maps",
-                        "route_distance_meters": float(leg["distance"]["value"]),
-                        "route_duration_seconds": float(duration),
-                        "route_polyline": route["overview_polyline"]["points"],
-                    }
+        async with routing_semaphore:
+            async with httpx.AsyncClient(timeout=2.0) as client:
+                if GOOGLE_MAPS_API_KEY:
+                    resp = await client.get(
+                        "https://maps.googleapis.com/maps/api/directions/json",
+                        params={
+                            "origin": f"{origin_lat},{origin_lon}",
+                            "destination": f"{dest_lat},{dest_lon}",
+                            "departure_time": "now",
+                            "key": GOOGLE_MAPS_API_KEY,
+                        },
+                    )
+                    data = resp.json()
+                    if data.get("routes"):
+                        route = data["routes"][0]
+                        leg = route["legs"][0]
+                        duration = leg.get("duration_in_traffic", leg["duration"])["value"]
+                        return {
+                            "provider": "google_maps",
+                            "route_distance_meters": float(leg["distance"]["value"]),
+                            "route_duration_seconds": float(duration),
+                            "route_polyline": route["overview_polyline"]["points"],
+                        }
 
-            osrm_url = (
-                f"{OSRM_BASE_URL}/route/v1/driving/"
-                f"{origin_lon},{origin_lat};{dest_lon},{dest_lat}"
-            )
-            resp = await client.get(osrm_url, params={"overview": "simplified"})
-            data = resp.json()
-            if data.get("code") == "Ok" and data.get("routes"):
-                route = data["routes"][0]
-                return {
-                    "provider": "osrm",
-                    "route_distance_meters": float(route["distance"]),
-                    "route_duration_seconds": float(route["duration"]),
-                    "route_polyline": route["geometry"],
-                }
+                osrm_url = (
+                    f"{OSRM_BASE_URL}/route/v1/driving/"
+                    f"{origin_lon},{origin_lat};{dest_lon},{dest_lat}"
+                )
+                resp = await client.get(osrm_url, params={"overview": "simplified"})
+                data = resp.json()
+                if data.get("code") == "Ok" and data.get("routes"):
+                    route = data["routes"][0]
+                    return {
+                        "provider": "osrm",
+                        "route_distance_meters": float(route["distance"]),
+                        "route_duration_seconds": float(route["duration"]),
+                        "route_polyline": route["geometry"],
+                    }
     except Exception as exc:
         print(f"[ROUTING FALLBACK] {exc}")
 
@@ -243,6 +273,30 @@ async def health_check():
 async def receive_crash_alert(
     payload: CrashAlertPayload, background_tasks: BackgroundTasks
 ):
+    nearest_station = find_nearest_station(payload.latitude, payload.longitude)
+    route_info = await calculate_fastest_route(
+        nearest_station["latitude"],
+        nearest_station["longitude"],
+        payload.latitude,
+        payload.longitude,
+    )
+
+    eta_mins = round((route_info.get("route_duration_seconds") or 0) / 60, 1)
+    google_maps_route_url = (
+        f"https://www.google.com/maps/dir/?api=1"
+        f"&origin={nearest_station['latitude']},{nearest_station['longitude']}"
+        f"&destination={payload.latitude},{payload.longitude}"
+        f"&travelmode=driving"
+    )
+    sms_mode = (
+        "twilio_live"
+        if (TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN and TWILIO_FROM_NUMBER)
+        else "mock_sms"
+    )
+    sms_body = build_sms_body(payload, eta_mins, google_maps_route_url)
+    dispatched_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    # Single atomic DB write for both crash & dispatch log
     async with db_write_lock:
         async with aiosqlite.connect(DB_PATH) as db:
             await db.execute("PRAGMA busy_timeout=15000;")
@@ -268,22 +322,41 @@ async def receive_crash_alert(
                     payload.contact_number,
                 ),
             )
+            await db.execute(
+                """
+                INSERT OR REPLACE INTO dispatches (
+                    crash_id, dispatch_station_id, station_name, station_phone,
+                    route_provider, route_distance_meters, route_duration_seconds,
+                    eta_minutes, google_maps_route_url, sms_mode, sms_body, dispatched_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    payload.crash_id,
+                    nearest_station["dispatch_station_id"],
+                    nearest_station["name"],
+                    nearest_station["phone"],
+                    route_info["provider"],
+                    route_info["route_distance_meters"],
+                    route_info["route_duration_seconds"],
+                    eta_mins,
+                    google_maps_route_url,
+                    sms_mode,
+                    sms_body,
+                    dispatched_at,
+                ),
+            )
             await db.commit()
 
-    nearest_station = find_nearest_station(payload.latitude, payload.longitude)
-    route_info = await calculate_fastest_route(
-        nearest_station["latitude"],
-        nearest_station["longitude"],
-        payload.latitude,
-        payload.longitude,
-    )
-    background_tasks.add_task(send_ambulance_sms, nearest_station, payload, route_info)
+    background_tasks.add_task(send_ambulance_sms, nearest_station, sms_body)
 
     return {
         "crash": payload.model_dump(),
         "dispatch": {
             "dispatch_station_id": nearest_station["dispatch_station_id"],
+            "station_name": nearest_station["name"],
             "alert_dispatched": True,
+            "eta_minutes": eta_mins,
+            "google_maps_route_url": google_maps_route_url,
             **route_info,
         },
     }
@@ -358,3 +431,27 @@ async def update_hospital_status(crash_id: str, update: HospitalStatusUpdatePayl
                 await db.execute("SELECT * FROM crashes WHERE crash_id = ?", (crash_id,))
             ).fetchone()
             return row_to_contract_dict(row)
+
+
+# --- Helper Endpoint 1: Live Ambulance SMS & Route Dispatch Proof (Tasks 5 & 6) ---
+@app.get("/dispatches")
+async def list_dispatches():
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute("SELECT * FROM dispatches ORDER BY dispatched_at DESC")
+        rows = await cursor.fetchall()
+        return [dict(r) for r in rows]
+
+
+# --- Helper Endpoint 2: Clean dummy records after Dipansh's load test ---
+@app.delete("/crashes/clear-load-test")
+async def clear_load_test_crashes():
+    async with db_write_lock:
+        async with aiosqlite.connect(DB_PATH) as db:
+            c1 = await db.execute("DELETE FROM crashes WHERE crash_id LIKE 'LOAD_CRASH_%'")
+            c2 = await db.execute("DELETE FROM dispatches WHERE crash_id LIKE 'LOAD_CRASH_%'")
+            await db.commit()
+            return {
+                "deleted_crashes": c1.rowcount,
+                "deleted_dispatches": c2.rowcount,
+            }
