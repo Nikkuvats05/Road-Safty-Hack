@@ -69,3 +69,4 @@ All four components communicate through one strict **Master API Contract** (11 e
     • Reviews case & optional photo_url
     • Taps "Accept" or "Refer to Major Hospital" (+ referral_hospital_id)
     • Calls PATCH /crash/{crash_id}/status
+    .
